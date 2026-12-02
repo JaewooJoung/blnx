@@ -1,5 +1,5 @@
 #!/bin/bash
-# fixwifi.sh — RedmiBook QCA6174 (ath10k) Wi-Fi 고정 + #Telia-5925E8 연결 (Arch / Blunux)
+# fixwifi.sh — RedmiBook QCA6174 (ath10k) 펌웨어 교체 (Arch / Blunux)
 #
 # 원리 (mstreet97/Qualcomm-Atheros-QCA6174-Linux-Firmware-fixer 를 안전하게 재구성):
 #   hw3.0 의 최신 펌웨어/보드 파일을 치우고 구버전 firmware-4.bin(WLAN.RM.2.0-00180)
@@ -9,11 +9,7 @@
 #   - pacman 훅 설치 → linux-firmware 업데이트 후 자동 재적용
 #
 # 실행:      curl -fsSL https://raw.githubusercontent.com/JaewooJoung/blnx/main/fixwifi.sh | bash
-# 되돌리기:  curl -fsSL .../fixwifi.sh | bash -s -- --revert
-# 연결만:    curl -fsSL .../fixwifi.sh | bash -s -- --connect
-
-SSID="${SSID:-#Telia-5925E8}"
-BSSID="${BSSID:-2C:79:D7:59:25:EF}"
+# 되돌리기:  curl -fsSL https://raw.githubusercontent.com/JaewooJoung/blnx/main/fixwifi.sh | bash -s -- --revert
 
 SRC="https://raw.githubusercontent.com/mstreet97/Qualcomm-Atheros-QCA6174-Linux-Firmware-fixer/master/ath10k-firmware/QCA6174/hw3.0"
 STORE="/usr/local/share/ath10k-fix"
@@ -22,29 +18,38 @@ HOOK="/etc/pacman.d/hooks/ath10k-fix.hook"
 FWDIR="/usr/lib/firmware/ath10k/QCA6174/hw3.0"
 BAKROOT="/var/lib/ath10k-fix"
 
-MODE="${1:-all}"
+reload() {
+    echo "== 드라이버 다시 불러오기 =="
+    sudo modprobe -r ath10k_pci ath10k_core 2>/dev/null
+    sleep 1
+    sudo modprobe ath10k_pci
+    sleep 6
+    sudo dmesg | grep -i ath10k | tail -6
+    echo
+    nmcli device 2>/dev/null | grep -E 'DEVICE|wifi' || ip -br link
+}
 
 # ---------------------------------------------------------------- 되돌리기
-if [ "$MODE" = "--revert" ]; then
+if [ "$1" = "--revert" ]; then
     echo "== 되돌리기 =="
-    LAST="$(ls -1d "$BAKROOT"/backup-* 2>/dev/null | head -1)"   # 가장 처음(원본) 백업
+    FIRST="$(ls -1d "$BAKROOT"/backup-* 2>/dev/null | head -1)"   # 가장 처음(원본) 백업
     sudo rm -f "$HOOK"
-    if [ -n "$LAST" ]; then
+    if [ -n "$FIRST" ]; then
         sudo rm -f "$FWDIR"/*
-        sudo cp -a "$LAST"/. "$FWDIR"/
-        echo "복원: $LAST"
+        sudo cp -a "$FIRST"/. "$FWDIR"/
+        # 예전 ath10k-override.sh 가 넣은 Surface board-2.bin 제거 → 순수 패키지 상태
+        sudo rm -f "$FWDIR/board-2.bin" "$FWDIR/board-2.bin.orig-backup"
+        echo "복원: $FIRST"
     else
-        echo "백업이 없음 → linux-firmware 재설치로 복원"
+        echo "백업 없음 → linux-firmware 재설치로 복원"
         sudo pacman -S --noconfirm linux-firmware $(pacman -Qq linux-firmware-atheros 2>/dev/null)
     fi
-    sudo modprobe -r ath10k_pci ath10k_core 2>/dev/null; sudo modprobe ath10k_pci
-    sleep 5; sudo dmesg | grep -i 'ath10k.*firmware ver' | tail -1
+    reload
     exit 0
 fi
 
-# ---------------------------------------------------------------- 1. 펌웨어 받기
-if [ "$MODE" != "--connect" ]; then
-echo "== [1/5] 구버전 펌웨어 확보 =="
+# ---------------------------------------------------------------- 1. 펌웨어 확보
+echo "== [1/3] 구버전 펌웨어 확보 =="
 sudo mkdir -p "$STORE"
 for f in board-2.bin firmware-4.bin_WLAN.RM.2.0-00180-QCARMSWPZ-1; do
     if [ -s "$STORE/$f" ]; then
@@ -58,15 +63,14 @@ done
 [ "$(stat -c %s "$STORE/board-2.bin")" -eq 8124 ] || { echo "✖ board 파일 크기 이상"; exit 1; }
 
 # ---------------------------------------------------------------- 2. 적용 스크립트 + pacman 훅
-echo "== [2/5] 적용 스크립트·pacman 훅 설치 =="
+echo "== [2/3] 적용 스크립트·pacman 훅 설치 =="
 sudo tee "$APPLY" > /dev/null <<EOF
 #!/bin/bash
 # ath10k-fix-apply — QCA6174 hw3.0 펌웨어를 구버전으로 고정 (fixwifi.sh 가 설치)
 STORE="$STORE"; FWDIR="$FWDIR"; BAKROOT="$BAKROOT"
 [ -s "\$STORE/board-2.bin" ] || { echo "ath10k-fix: 펌웨어 보관본 없음"; exit 0; }
 mkdir -p "\$FWDIR" "\$BAKROOT"
-# 현재 상태가 이미 적용된 상태면 건너뜀
-if [ "\$(ls -1 "\$FWDIR" | sort | tr '\n' ' ')" = "board.bin firmware-4.bin " ] && \
+if [ "\$(ls -1 "\$FWDIR" | sort | tr '\n' ' ')" = "board.bin firmware-4.bin " ] && \\
    cmp -s "\$FWDIR/firmware-4.bin" "\$STORE/firmware-4.bin_WLAN.RM.2.0-00180-QCARMSWPZ-1"; then
     echo "ath10k-fix: 이미 적용됨"; exit 0
 fi
@@ -96,56 +100,11 @@ Exec = $APPLY
 EOF
 echo "훅: $HOOK"
 
-# ---------------------------------------------------------------- 3. 적용 + 드라이버 재로드
-echo "== [3/5] 펌웨어 적용 =="
+# ---------------------------------------------------------------- 3. 적용
+echo "== [3/3] 펌웨어 적용 =="
 sudo "$APPLY"
 ls -la "$FWDIR"
-sudo modprobe -r ath10k_pci ath10k_core 2>/dev/null
-sleep 1
-sudo modprobe ath10k_pci
-sleep 6
-sudo dmesg | grep -i ath10k | tail -6
-fi
-
-# ---------------------------------------------------------------- 4. Telia 연결
-echo "== [4/5] '$SSID' 연결 =="
-IFACE="$(iw dev 2>/dev/null | awk '/Interface/{print $2; exit}')"
-IFACE="${IFACE:-wlp1s0}"
-sudo rfkill unblock wifi
-sudo systemctl enable --now NetworkManager >/dev/null 2>&1
-nmcli radio wifi on
-sleep 2
-nmcli dev wifi rescan ifname "$IFACE" 2>/dev/null
-sleep 5
-nmcli -f IN-USE,BSSID,SSID,BAND,CHAN,SIGNAL dev wifi list ifname "$IFACE" | grep -F -- "$SSID" \
-    || echo "⚠ 스캔에 '$SSID' 안 보임 — BSSID 로 시도"
-
-if [ -z "$PASS" ]; then
-    read -r -s -p "'$SSID' 비밀번호: " PASS < /dev/tty
-    echo
-fi
-nmcli connection delete "$SSID" >/dev/null 2>&1
-nmcli connection delete "JJgal26u" >/dev/null 2>&1      # 임시 핫스팟 프로필 정리
-
-if nmcli dev wifi connect "$SSID" password "$PASS" ifname "$IFACE"; then
-    echo "SSID 로 연결 성공"
-elif nmcli dev wifi connect "$BSSID" password "$PASS" ifname "$IFACE"; then
-    echo "BSSID 로 연결 성공"
-else
-    echo "✖ 연결 실패. 최근 로그:"
-    sudo journalctl -u NetworkManager -b --no-pager | tail -20
-    sudo dmesg | grep -i ath10k | tail -10
-    exit 1
-fi
-nmcli connection modify "$SSID" connection.autoconnect yes connection.autoconnect-priority 100 2>/dev/null
-
-# ---------------------------------------------------------------- 5. 확인
-echo "== [5/5] 인터넷 확인 =="
-sleep 3
-nmcli device status | grep -E "DEVICE|$IFACE"
-if ping -c 2 -W 3 1.1.1.1 >/dev/null 2>&1 && ping -c 1 -W 3 github.com >/dev/null 2>&1; then
-    echo "✔ 인터넷 OK"
-else
-    echo "⚠ Wi-Fi 는 연결됐지만 인터넷/DNS 응답 없음"
-    ip -br addr show "$IFACE"
-fi
+reload
+echo
+echo "dmesg 에 'firmware ver WLAN.RM.2.0-00180' 이 보이면 교체 성공."
+echo "되돌리기:  ... | bash -s -- --revert"
