@@ -50,11 +50,16 @@ fi
 
 # ---------------------------------------------------------------- 1. 펌웨어 확보
 echo "== [1/3] 구버전 펌웨어 확보 =="
+sudo -v || exit 1                      # sudo 암호를 먼저 받아 둠
 sudo mkdir -p "$STORE"
+for f in board-2.bin firmware-4.bin_WLAN.RM.2.0-00180-QCARMSWPZ-1; do
+    [ -s "$STORE/$f" ] || echo "받는 중: $f  (최대 15초 연결 대기, 3회 재시도)"
+done
 for f in board-2.bin firmware-4.bin_WLAN.RM.2.0-00180-QCARMSWPZ-1; do
     if [ -s "$STORE/$f" ]; then
         echo "있음: $f"
-    elif sudo curl -fsSL "$SRC/$f" -o "$STORE/$f"; then
+    elif sudo curl -4 -fL --progress-bar --connect-timeout 15 --max-time 180 --retry 3 \
+            "$SRC/$f" -o "$STORE/$f.part" && sudo mv "$STORE/$f.part" "$STORE/$f"; then
         echo "받음: $f"
     else
         echo "✖ $f 다운로드 실패 — 인터넷 연결 후 다시 실행하세요"; exit 1
