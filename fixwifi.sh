@@ -1,74 +1,80 @@
 #!/bin/bash
-# wifidiag.sh — Qualcomm Atheros (QCA6174 / ath10k) Wi-Fi 진단 스크립트
-# 시스템을 변경하지 않고 정보만 수집합니다.
-# 결과: ~/wifi-diag-YYYYmmdd-HHMMSS.txt
+# ath10k-override.sh — linux-surface/ath10k-firmware-override 의 board-2.bin 을
+# 일반 Arch 커널에서 쓰도록 설치 (QCA6174 hw3.0)
+#
+# 사용법:
+#   ./ath10k-override.sh            설치
+#   ./ath10k-override.sh --revert   원래대로 되돌리기
+#
+# 인터넷이 없으면: 다른 PC에서 아래 URL의 board-2.bin 을 받아
+# 이 스크립트와 같은 폴더에 두고 실행하세요.
+set -e
 
-OUT="$HOME/wifi-diag-$(date +%Y%m%d-%H%M%S).txt"
+URL="https://raw.githubusercontent.com/linux-surface/ath10k-firmware-override/master/board-2.bin"
+FWDIR="/usr/lib/firmware/ath10k/QCA6174/hw3.0"
+TARGET="$FWDIR/board-2.bin"          # 압축 안 된 파일이 .zst 보다 먼저 로드됨
+BACKUP="$FWDIR/board-2.bin.orig-backup"
+HERE="$(cd "$(dirname "$0")" && pwd)"
 
-sec() { printf '\n===== %s =====\n' "$1"; }
-run() { printf '\n$ %s\n' "$*"; eval "$@" 2>&1; }
+reload() {
+    echo "드라이버 다시 불러오는 중..."
+    sudo modprobe -r ath10k_pci ath10k_core 2>/dev/null || true
+    sleep 1
+    sudo modprobe ath10k_pci
+    sleep 5
+    echo "---- dmesg (ath10k) ----"
+    sudo dmesg | grep -i ath10k | tail -12
+    echo "---- 인터페이스 ----"
+    nmcli device 2>/dev/null || ip -br link
+}
 
-{
-sec "1. 시스템 / 커널"
-run "uname -a"
-run "cat /etc/os-release | head -3"
-run "cat /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/product_name 2>/dev/null"
+if [ "$1" = "--revert" ]; then
+    echo "[되돌리기]"
+    if [ -f "$BACKUP" ]; then
+        sudo mv -f "$BACKUP" "$TARGET"
+        echo "이전 board-2.bin 복원"
+    else
+        sudo rm -f "$TARGET"
+        echo "덮어쓴 board-2.bin 삭제 → 패키지 기본 board-2.bin.zst 사용"
+    fi
+    reload
+    exit 0
+fi
 
-sec "2. PCI 장치 (QCA6174 = 168c:003e)"
-run "lspci -nnk | grep -A4 -i 'network\|atheros\|qualcomm'"
+echo "[1/4] 카드 확인"
+if ! lspci -nn | grep -q '168c:003e'; then
+    echo "QCA6174 (168c:003e) 를 찾지 못했습니다. 중단." ; exit 1
+fi
+lspci -vnn -d 168c:003e | grep -i 'subsystem' || true
 
-sec "3. 로드된 모듈"
-run "lsmod | grep -i 'ath\|cfg80211\|mac80211'"
-run "modinfo ath10k_pci 2>/dev/null | grep -i '^filename\|^version\|^firmware' | head"
+echo "[2/4] board-2.bin 준비"
+TMP="$(mktemp)"
+if [ -f "$HERE/board-2.bin" ]; then
+    cp "$HERE/board-2.bin" "$TMP"
+    echo "로컬 파일 사용: $HERE/board-2.bin"
+else
+    curl -fsSL "$URL" -o "$TMP" || {
+        echo "다운로드 실패 (인터넷 없음?). board-2.bin 을 이 폴더에 두고 다시 실행하세요."
+        rm -f "$TMP"; exit 1; }
+fi
+[ -s "$TMP" ] || { echo "파일이 비어 있음. 중단."; exit 1; }
 
-sec "4. 모듈 옵션 (fixwifi.sh 등이 남긴 설정)"
-run "ls -la /etc/modprobe.d/"
-run "grep -rH . /etc/modprobe.d/ 2>/dev/null | grep -i 'ath\|blacklist'"
-run "cat /sys/module/ath10k_core/parameters/* 2>/dev/null | head -20"
-run "grep -H . /sys/module/ath10k_core/parameters/* 2>/dev/null"
-run "grep -H . /sys/module/ath10k_pci/parameters/* 2>/dev/null"
+echo "[3/4] 설치 (기존 파일 백업)"
+if [ -f "$TARGET" ] && [ ! -f "$BACKUP" ]; then
+    sudo cp "$TARGET" "$BACKUP"
+fi
+sudo install -Dm644 "$TMP" "$TARGET"
+rm -f "$TMP"
+ls -la "$FWDIR"
 
-sec "5. 펌웨어 파일"
-run "ls -la /usr/lib/firmware/ath10k/QCA6174/ 2>/dev/null"
-run "ls -la /usr/lib/firmware/ath10k/QCA6174/hw3.0/ 2>/dev/null"
-run "pacman -Q 2>/dev/null | grep -i 'linux-firmware\|^linux \|linux-lts\|linux-zen'"
+# 예전 스크립트가 남긴 skip_otp 옵션 정리
+if [ -f /etc/modprobe.d/ath10k.conf ]; then
+    sudo mv /etc/modprobe.d/ath10k.conf /etc/modprobe.d/ath10k.conf.disabled
+    echo "/etc/modprobe.d/ath10k.conf → .disabled 로 비활성화"
+fi
 
-sec "6. 커널 로그 (ath10k / 펌웨어 오류)"
-run "sudo dmesg | grep -i 'ath10k\|firmware\|wlan\|wlp\|cfg80211\|board' | tail -60"
-
-sec "7. rfkill (차단 여부)"
-run "rfkill list"
-
-sec "8. 네트워크 인터페이스"
-run "ip -br link"
-run "iw dev"
-run "iw reg get | head -15"
-
-sec "9. NetworkManager / 다른 네트워크 데몬"
-run "systemctl is-active NetworkManager iwd wpa_supplicant systemd-networkd 2>/dev/null"
-run "nmcli general status"
-run "nmcli radio"
-run "nmcli device status"
-run "ls /etc/NetworkManager/conf.d/ && cat /etc/NetworkManager/conf.d/*.conf 2>/dev/null"
-
-sec "10. 주변 AP 스캔"
-run "nmcli -f SSID,CHAN,SIGNAL,SECURITY device wifi list --rescan yes | head -15"
-
-sec "11. NetworkManager 최근 로그"
-run "sudo journalctl -u NetworkManager -b --no-pager | grep -i 'wifi\|wlan\|wlp\|supplicant\|fail\|error' | tail -40"
-
-sec "12. 전원 관리 / ASPM"
-run "cat /sys/module/pcie_aspm/parameters/policy 2>/dev/null"
-run "for i in \$(iw dev | awk '/Interface/{print \$2}'); do iw dev \$i get power_save; done"
-} > "$OUT"
-
-echo "진단 완료: $OUT"
+echo "[4/4] 적용"
+reload
 echo
-echo "---- 핵심 요약 ----"
-grep -i 'ath10k' "$OUT" | grep -i 'fail\|error\|unable\|timeout\|crash\|could not\|board' | sort -u | head -15
-echo
-grep -i 'blocked: yes' "$OUT" && echo "⚠ rfkill 차단 있음"
-grep -q 'skip_otp' "$OUT" && echo "⚠ /etc/modprobe.d 에 skip_otp 옵션 있음 — 보드 데이터 로딩을 방해할 수 있음"
-lspci -nn | grep -q '168c:003e' || echo "⚠ QCA6174(168c:003e) PCI 장치가 안 보임 — 카드 장착/BIOS 확인"
-echo
-echo "전체 내용은 위 파일을 열어 확인하거나 Claude에게 붙여넣으세요."
+echo "완료. dmesg 에 'failed to fetch board data' 가 보이면 맞지 않는 보드 파일이므로"
+echo "  ./ath10k-override.sh --revert  로 되돌리세요."
